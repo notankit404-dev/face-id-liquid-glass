@@ -5,11 +5,31 @@ No XML drawables, no image/SVG assets, no third-party libraries.
 
 ## Download & install
 
-- **APK:** grab `face-id-liquid-glass-debug.apk` from the [latest release](https://github.com/notankit404-dev/face-id-liquid-glass/releases/latest).
+- **APK:** grab `face-id-liquid-glass-debug.apk` from the [v1.0.0 release](https://github.com/notankit404-dev/face-id-liquid-glass/releases/tag/v1.0.0) ([direct download](https://github.com/notankit404-dev/face-id-liquid-glass/releases/download/v1.0.0/face-id-liquid-glass-debug.apk)).
 - It is debug-signed, universal (pure Kotlin, no native libraries) and runs on **Android 8.0+ (API 26+)**.
 - On the phone: open the downloaded APK and allow "Install unknown apps" when prompted.
 - Or via adb: `adb install face-id-liquid-glass-debug.apk`
 - The full animation (AGSL refraction) is used on **Android 13+ (API 33+)**; older phones automatically use the vector lens band.
+
+## Lock-screen LSPosed module (PixelOS · Android 17)
+
+There is a companion **LSPosed module** that puts this glyph on the real system lock screen in place
+of the stock face-recognition feedback.
+
+- **Module APK:** [`face-id-lockscreen-module-debug.apk`](https://github.com/notankit404-dev/face-id-liquid-glass/releases/download/module-v1.0.0/face-id-lockscreen-module-debug.apk)
+- **Requires:** rooted PixelOS Android 17 with **LSPosed** (modern libxposed API 101+), face unlock
+  enrolled, and a PIN/pattern/password fallback. The demo app is not needed on the phone.
+- **Install:** install the APK → enable **Face ID Lock Screen** in LSPosed → keep
+  `com.android.systemui` in scope → reboot or restart SystemUI → unlock once with PIN/pattern after
+  reboot, then lock and look at the phone.
+- **What it changes:** hides “Recognizing face…” and the camera-cutout scanning rim (camera privacy
+  dot still works), and draws the Liquid Glass glyph at the centre of the lock screen while face auth
+  runs, turning green/checkmark on success and shaking red on failure.
+- **Source & details:** [`lockscreen-module/`](lockscreen-module/README.md) — pure Android
+  `Canvas`/AGSL port (no Compose in SystemUI), hooks resolved defensively, logs under the
+  `FaceIdLockScreen` tag.
+- **Status:** written against the PixelOS-AOSP `seventeen` SystemUI sources and compiled cleanly;
+  not yet runtime-tested on a physical device (no device/emulator in the build environment).
 
 ## What is inside
 
@@ -18,6 +38,7 @@ No XML drawables, no image/SVG assets, no third-party libraries.
 | `FaceIdGlyph.kt` | Pure vector renderer: 100×100 geometry, `PathMeasure` trims, glass palette, comet, lens band, optional AGSL refraction (`RuntimeShader`, API 33+). |
 | `FaceIdScanAnimation.kt` | `FaceIdState`, the spring-only, interruptible motion state machine (`Animatable` per visual property) and the public `FaceIdScanAnimation` composable. |
 | `FaceIdDemoScreen.kt` | Black full-screen demo: 150.dp glyph, Scan / Success / Failure / Reset, Glass and Slow-mo 0.25x toggles, 70 / 30 outcome, one-shot autoplay on first launch, and `@Preview`s. |
+| `lockscreen-module/` | Standalone Gradle project for the LSPosed module (`com.ankit.faceid.lockscreen`): Canvas renderer, lock-screen hooks, preview/instructions activity. See [`lockscreen-module/README.md`](lockscreen-module/README.md). |
 
 ## Behaviour
 

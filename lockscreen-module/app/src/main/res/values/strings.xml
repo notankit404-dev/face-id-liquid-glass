@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Face ID Lock Screen</string>
+    <string name="xposed_description">Replaces the PixelOS lock-screen face recognition UI with the Liquid Glass Face ID animation.</string>
+</resources>
