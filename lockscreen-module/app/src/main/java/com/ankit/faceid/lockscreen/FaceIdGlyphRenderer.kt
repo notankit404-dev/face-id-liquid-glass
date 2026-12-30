@@ -8,14 +8,9 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PathMeasure
 import android.graphics.RadialGradient
-import android.graphics.RenderEffect
-import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.SweepGradient
-import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 internal const val VIEWPORT = 100f
 private const val CENTER = 50f
@@ -29,17 +24,12 @@ private const val BREATH_AMOUNT = 0.022f
 private const val LENS_BAND_HALF_WIDTH = 14f
 private const val LENS_TRAVEL = 82f
 private const val MAX_FRAME_RADIUS = 46f
-private const val TAU = (PI * 2.0).toFloat()
 
 private const val COLOR_WHITE = 0xFFFFFFFF.toInt()
 private const val COLOR_BLACK = 0xFF000000.toInt()
 private const val COLOR_SUCCESS = 0xFF34C759.toInt()
 private const val COLOR_ERROR = 0xFFFF453A.toInt()
 private const val COLOR_NEUTRAL = 0xFFC9CED6.toInt()
-
-// Travel direction of the diagonal lens: 30 degrees below horizontal.
-private val LENS_DIR_X = cos(PI.toFloat() / 6f)
-private val LENS_DIR_Y = sin(PI.toFloat() / 6f)
 
 /** Snapshot of every animated property consumed by the vector renderer. */
 internal interface FaceIdRenderState {
@@ -129,89 +119,28 @@ internal class FaceIdGlyphRenderer {
         Shader.TileMode.CLAMP,
     )
 
-    // ---- AGSL lens (API 33+, always available on the module's Android 17 target) ----
-    private var lensShader: RuntimeShader? = null
-
-    val lensEffect: RenderEffect? = runCatching {
-        val shader = RuntimeShader(AGSL_LENS_SHADER)
-        lensShader = shader
-        RenderEffect.createRuntimeShaderEffect(shader, "content")
-    }.getOrNull()
-
-    /**
-     * Updates the AGSL uniforms for this frame. Returns true when the shader
-     * lens is active, in which case the vector lens sheen is dialled down.
-     */
-    fun updateLens(
-        width: Int,
-        height: Int,
-        unit: Float,
-        originX: Float,
-        originY: Float,
-        values: FaceIdRenderState,
-        glass: Boolean,
-    ): Boolean {
-        val shader = lensShader ?: return false
-        if (!glass) return false
-        val rootA = values.rootAlpha.coerceIn(0f, 1f)
-        val lensA = values.lensAlpha.coerceIn(0f, 1f) * rootA
-        if (lensA <= 0.005f || width <= 0 || height <= 0) return false
-
-        val s = values.successMix.coerceIn(0f, 1f)
-        val e = values.errorMix.coerceIn(0f, 1f)
-        val sat = values.saturation.coerceIn(0f, 1f)
-        val wSuccess = s * (1f - e)
-        val wError = e
-        val neutralWeight = ((wSuccess + wError) * (1f - sat)).coerceIn(0f, 1f)
-
-        val breath = 1f + values.breathWave.coerceIn(0f, 1f) *
-            values.breathWeight.coerceIn(0f, 1f) * BREATH_AMOUNT
-        val totalScale = values.baseScale * breath
-        val travel = -LENS_TRAVEL + 2f * LENS_TRAVEL * values.lensPhase.coerceIn(-0.5f, 1.5f)
-        val localX = CENTER + values.shakeX + LENS_DIR_X * travel * totalScale
-        val localY = CENTER + LENS_DIR_Y * travel * totalScale
-        val centerX = originX + localX * unit
-        val centerY = originY + localY * unit
-        val halfWidth = LENS_BAND_HALF_WIDTH * unit * totalScale.coerceAtLeast(0.1f)
-        var tint = lerpColor(COLOR_WHITE, COLOR_SUCCESS, s * 0.42f)
-        tint = lerpColor(tint, COLOR_ERROR, e * 0.78f)
-        tint = lerpColor(tint, COLOR_NEUTRAL, neutralWeight)
-
-        shader.setFloatUniform("lensCenter", centerX, centerY)
-        shader.setFloatUniform("lensDir", LENS_DIR_X, LENS_DIR_Y)
-        shader.setFloatUniform("bandHalfWidth", halfWidth)
-        shader.setFloatUniform("refractStrength", halfWidth * 0.105f)
-        shader.setFloatUniform("lensAlpha", lensA)
-        shader.setFloatUniform("tint", Color.red(tint) / 255f, Color.green(tint) / 255f, Color.blue(tint) / 255f, 1f)
-        return true
-    }
-
     fun draw(
         canvas: Canvas,
         values: FaceIdRenderState,
         unit: Float,
         originX: Float,
         originY: Float,
-        shaderLens: Boolean,
     ) {
         val rootAlpha = values.rootAlpha.coerceIn(0f, 1f)
         if (rootAlpha <= 0.0005f) return
 
         ensureFrame(values.radiusParam)
-        val lensA = values.lensAlpha.coerceIn(0f, 1f) * rootAlpha
-        val lensOverlayScale = if (shaderLens && lensA > 0.005f) 0.55f else 1f
 
         canvas.save()
         canvas.translate(originX, originY)
         canvas.scale(unit, unit)
-        drawGlyphLocal(canvas, values, lensOverlayScale)
+        drawGlyphLocal(canvas, values)
         canvas.restore()
     }
 
     private fun drawGlyphLocal(
         canvas: Canvas,
         values: FaceIdRenderState,
-        lensOverlayScale: Float,
     ) {
         activeCanvas = canvas
         val rootA = values.rootAlpha.coerceIn(0f, 1f)
@@ -438,7 +367,7 @@ internal class FaceIdGlyphRenderer {
         // top-left to bottom-right, clipped to the glyph bounds.
         if (lensA > 0.0005f) {
             val travel = -LENS_TRAVEL + 2f * LENS_TRAVEL * values.lensPhase.coerceIn(-0.5f, 1.5f)
-            val layerA = lensA * lensOverlayScale
+            val layerA = lensA
             canvas.save()
             canvas.clipPath(outerClip)
             canvas.rotate(30f, CENTER, CENTER)
@@ -679,46 +608,6 @@ internal class FaceIdGlyphRenderer {
             }
             return SweepGradient(CENTER, CENTER, colors, positions)
         }
-    }
-
-    companion object {
-        private const val AGSL_LENS_SHADER = """
-            uniform shader content;
-            uniform float2 lensCenter;
-            uniform float2 lensDir;
-            uniform float bandHalfWidth;
-            uniform float refractStrength;
-            uniform float lensAlpha;
-            uniform float4 tint;
-
-            half4 main(float2 coord) {
-                if (lensAlpha <= 0.002) {
-                    return content.eval(coord);
-                }
-                float2 p = coord - lensCenter;
-                float d = dot(p, lensDir);
-                float x = d / max(bandHalfWidth, 1.0);
-                if (abs(x) > 3.0) {
-                    return content.eval(coord);
-                }
-                float2 perp = float2(-lensDir.y, lensDir.x);
-                float g = exp(-2.6 * x * x);
-                float slope = -5.2 * x * g;
-                float2 offset = perp * (slope * refractStrength * 0.58);
-
-                half4 cr = content.eval(coord + offset * 1.18);
-                half4 cg = content.eval(coord + offset);
-                half4 cb = content.eval(coord + offset * 0.84);
-                half3 base = half3(cr.r, cg.g, cb.b);
-                half a = cg.a;
-
-                float sheen = g * lensAlpha;
-                half3 col = base * (1.0 + sheen * 0.46)
-                    + tint.rgb * (sheen * 0.17 * a)
-                    + half3(0.055, 0.055, 0.055) * (sheen * a);
-                return half4(col, a);
-            }
-        """
     }
 }
 

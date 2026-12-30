@@ -2,7 +2,7 @@ package com.ankit.faceid.lockscreen
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.RenderEffect
+import android.util.Log
 import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
@@ -20,6 +20,15 @@ private const val GLYPH_SIZE_DP = 150f
 
 /** Square layer around the glyph, with headroom for the outer glow. */
 private const val GLYPH_LAYER_DP = 200f
+
+private const val TAG = "FaceIdLockScreen"
+
+/**
+ * Large positive Z so the overlay draws above every sibling (keyguard sections
+ * in legacy mode, the Compose scene container in scene-container mode) without
+ * re-ordering the parent's children. Some SystemUI binders watch child order.
+ */
+private const val OVERLAY_Z = 10_000f
 
 /**
  * Spring-driven value. Retargeting keeps the current value and velocity, so
@@ -81,14 +90,17 @@ private class Spring(initial: Float) {
 private class ScheduledAction(var delay: Float, val action: () -> Unit)
 
 /**
- * Full-screen, non-interactive container. It exists so the AGSL RenderEffect
- * lives on a small fixed-size [FaceIdGlyphView] instead of the whole screen:
- * drawing a 200dp layer is cheap even on a busy lock-screen frame.
+ * Full-screen, non-interactive container around the fixed-size glyph view.
+ * Pure Canvas drawing: no RenderEffect / RuntimeShader is attached to SystemUI
+ * views, so a shader compilation failure can never take the process down.
  */
 internal class FaceIdLockView(context: Context) : FrameLayout(context) {
     private val glyph = FaceIdGlyphView(context)
 
-    val isActive: Boolean get() = visibility == VISIBLE
+    /** Invoked when the glyph hits an unexpected error so the controller can back off. */
+    var onFatalError: ((Throwable) -> Unit)? = null
+
+    private var pendingPost = false
 
     init {
         visibility = GONE
@@ -100,19 +112,73 @@ internal class FaceIdLockView(context: Context) : FrameLayout(context) {
         val side = (GLYPH_LAYER_DP * resources.displayMetrics.density + 0.5f).toInt()
         addView(glyph, LayoutParams(side, side, Gravity.CENTER))
         glyph.onHidden = { visibility = GONE }
+        glyph.onFatalError = { t -> onFatalError?.invoke(t) }
+    }
+
+    // KeyguardRootViewBinder drives translationX on every child it tracks while
+    // the shade is in GLANCEABLE_HUB. The overlay is positioned by its parent,
+    // so ignore external translations instead of following the clock.
+    override fun setTranslationX(translationX: Float) {
+        super.setTranslationX(0f)
+    }
+
+    override fun setTranslationY(translationY: Float) {
+        super.setTranslationY(0f)
     }
 
     private fun ensureOnTop() {
         if (visibility != VISIBLE) visibility = VISIBLE
-        val p = parent as? ViewGroup
-        if (p != null && p.indexOfChild(this) != p.childCount - 1) {
-            bringToFront()
+        // Z ordering instead of bringToFront(): draws above every sibling
+        // without mutating the host's child list.
+        if (translationZ != OVERLAY_Z) translationZ = OVERLAY_Z
+    }
+
+    private inline fun guarded(where: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            try {
+                Log.e(TAG, "FaceIdLockView.$where failed", t)
+            } catch (_: Throwable) {
+            }
+            try {
+                glyph.forceHide()
+            } catch (_: Throwable) {
+            }
+            try {
+                onFatalError?.invoke(t)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** Runs [action] once the view is attached; never loops if it never attaches. */
+    private fun whenAttached(action: () -> Unit) {
+        if (isAttachedToWindow) {
+            action()
+            return
+        }
+        if (pendingPost) return
+        pendingPost = true
+        post {
+            pendingPost = false
+            if (isAttachedToWindow && visibility == VISIBLE) {
+                guarded("posted") { action() }
+            }
         }
     }
 
     fun startScanning() {
+        guarded("startScanning") {
+            runStartScanning()
+        }
+    }
+
+    private fun runStartScanning() {
         if (!isAttachedToWindow) {
-            post { startScanning() }
+            // Make sure the posted runnable passes the visibility check and re-enters.
+            ensureOnTop()
+            whenAttached { runStartScanning() }
             return
         }
         ensureOnTop()
@@ -120,8 +186,15 @@ internal class FaceIdLockView(context: Context) : FrameLayout(context) {
     }
 
     fun playSuccess() {
+        guarded("playSuccess") {
+            runPlaySuccess()
+        }
+    }
+
+    private fun runPlaySuccess() {
         if (!isAttachedToWindow) {
-            post { playSuccess() }
+            ensureOnTop()
+            whenAttached { runPlaySuccess() }
             return
         }
         ensureOnTop()
@@ -129,8 +202,15 @@ internal class FaceIdLockView(context: Context) : FrameLayout(context) {
     }
 
     fun playFailure() {
+        guarded("playFailure") {
+            runPlayFailure()
+        }
+    }
+
+    private fun runPlayFailure() {
         if (!isAttachedToWindow) {
-            post { playFailure() }
+            ensureOnTop()
+            whenAttached { runPlayFailure() }
             return
         }
         ensureOnTop()
@@ -138,13 +218,23 @@ internal class FaceIdLockView(context: Context) : FrameLayout(context) {
     }
 
     /** Stops an in-progress scan (fades out) without touching success/failure. */
-    fun dismissIfScanning() {
+    fun dismissIfScanning() = guarded("dismissIfScanning") {
         glyph.dismissIfScanning()
     }
 
-    /** Immediately hides the glyph and stops its clock (used by the preview screen). */
-    fun forceHide() {
+    /** Immediately hides the glyph and stops its clock. */
+    fun forceHide() = guarded("forceHide") {
         glyph.forceHide()
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        if (!isVisible) {
+            try {
+                glyph.dismissIfScanning()
+            } catch (_: Throwable) {
+            }
+        }
     }
 }
 
@@ -206,10 +296,12 @@ internal class FaceIdGlyphView(context: Context) : View(context), FaceIdRenderSt
     override val rippleProgress: Float get() = spRipple.value
 
     var onHidden: (() -> Unit)? = null
+    var onFatalError: ((Throwable) -> Unit)? = null
 
     private var state = LockGlyphState.Idle
     private var hiddenAtRest = true
     private var running = false
+    private var dead = false
     private var lastFrameNanos = 0L
     private var loopStarted = false
     private var loopElapsed = 0f
@@ -217,21 +309,28 @@ internal class FaceIdGlyphView(context: Context) : View(context), FaceIdRenderSt
     private var breathElapsed = 0f
     private val scheduled = ArrayList<ScheduledAction>(8)
 
-    private var lastAppliedEffect: RenderEffect? = null
-
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            if (!running) return
-            val dt = if (lastFrameNanos == 0L) {
-                0f
-            } else {
-                ((frameTimeNanos - lastFrameNanos) * 1e-9f).coerceIn(0f, 0.05f)
+            if (!running || dead) return
+            try {
+                val dt = if (lastFrameNanos == 0L) {
+                    0f
+                } else {
+                    ((frameTimeNanos - lastFrameNanos) * 1e-9f).coerceIn(0f, 0.05f)
+                }
+                lastFrameNanos = frameTimeNanos
+                if (dt > 0f) step(dt)
+                updateFrame()
+            } catch (t: Throwable) {
+                fail(t)
+                return
             }
-            lastFrameNanos = frameTimeNanos
-            if (dt > 0f) step(dt)
-            updateFrame()
-            if (running) {
-                choreographer.postFrameCallback(this)
+            if (running && !dead) {
+                try {
+                    choreographer.postFrameCallback(this)
+                } catch (t: Throwable) {
+                    fail(t)
+                }
             }
         }
     }
@@ -243,10 +342,49 @@ internal class FaceIdGlyphView(context: Context) : View(context), FaceIdRenderSt
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
     }
 
+    /**
+     * Last line of defence: a failure inside the animation must never take
+     * SystemUI down. Permanently stop this view and report upward.
+     */
+    private fun fail(t: Throwable) {
+        if (dead) return
+        dead = true
+        try {
+            Log.e(TAG, "Glyph stopped after an unexpected error", t)
+        } catch (_: Throwable) {
+        }
+        try {
+            stopLoop()
+        } catch (_: Throwable) {
+        }
+        try {
+            visibility = GONE
+            onHidden?.invoke()
+        } catch (_: Throwable) {
+        }
+        try {
+            onFatalError?.invoke(t)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private inline fun guarded(where: String, block: () -> Unit) {
+        if (dead) return
+        try {
+            block()
+        } catch (t: Throwable) {
+            try {
+                Log.e(TAG, "Glyph.$where failed", t)
+            } catch (_: Throwable) {
+            }
+            fail(t)
+        }
+    }
+
     // ----------------------------------------------------------- public states
 
-    fun startScanning() {
-        if (state == LockGlyphState.Scanning) return
+    fun startScanning() = guarded("startScanning") {
+        if (state == LockGlyphState.Scanning) return@guarded
         clearSchedules()
         val fromRest = hiddenAtRest || visibility != VISIBLE
         state = LockGlyphState.Scanning
@@ -291,8 +429,8 @@ internal class FaceIdGlyphView(context: Context) : View(context), FaceIdRenderSt
         startLoop()
     }
 
-    fun playSuccess() {
-        if (state == LockGlyphState.Success) return
+    fun playSuccess() = guarded("playSuccess") {
+        if (state == LockGlyphState.Success) return@guarded
         clearSchedules()
         val fromRest = hiddenAtRest || visibility != VISIBLE
         state = LockGlyphState.Success
@@ -342,8 +480,8 @@ internal class FaceIdGlyphView(context: Context) : View(context), FaceIdRenderSt
         startLoop()
     }
 
-    fun playFailure() {
-        if (state == LockGlyphState.Failure) return
+    fun playFailure() = guarded("playFailure") {
+        if (state == LockGlyphState.Failure) return@guarded
         clearSchedules()
         val fromRest = hiddenAtRest || visibility != VISIBLE
         state = LockGlyphState.Failure
@@ -387,11 +525,11 @@ internal class FaceIdGlyphView(context: Context) : View(context), FaceIdRenderSt
     }
 
     /** Called when the system stops face auth without a success/failure result. */
-    fun dismissIfScanning() {
+    fun dismissIfScanning() = guarded("dismissIfScanning") {
         if (state == LockGlyphState.Scanning) beginIdle()
     }
 
-    fun forceHide() {
+    fun forceHide() = guarded("forceHide") {
         hideAndReset()
     }
 
@@ -494,8 +632,6 @@ internal class FaceIdGlyphView(context: Context) : View(context), FaceIdRenderSt
         hiddenAtRest = true
         visibility = GONE
         stopLoop()
-        lastAppliedEffect = null
-        setRenderEffect(null)
         loopStarted = false
         loopElapsed = 0f
         breathElapsed = 0f
@@ -607,33 +743,39 @@ internal class FaceIdGlyphView(context: Context) : View(context), FaceIdRenderSt
         val w = width
         val h = height
         if (w <= 0 || h <= 0) return
-        val unit = glyphSizePx / VIEWPORT
-        val originX = (w - VIEWPORT * unit) * 0.5f
-        val originY = (h - VIEWPORT * unit) * 0.5f
-        val lensActive = renderer.updateLens(w, h, unit, originX, originY, this, glass = true)
-        val effect = if (lensActive) renderer.lensEffect else null
-        if (effect !== lastAppliedEffect) {
-            lastAppliedEffect = effect
-            setRenderEffect(effect)
-        }
         invalidate()
     }
 
     // ------------------------------------------------------------------ view
 
     override fun onDraw(canvas: Canvas) {
-        val w = width
-        val h = height
-        if (w <= 0 || h <= 0) return
-        val unit = glyphSizePx / VIEWPORT
-        val originX = (w - VIEWPORT * unit) * 0.5f
-        val originY = (h - VIEWPORT * unit) * 0.5f
-        val shaderLens = lastAppliedEffect != null && lastAppliedEffect === renderer.lensEffect
-        renderer.draw(canvas, this, unit, originX, originY, shaderLens)
+        if (dead) return
+        try {
+            val w = width
+            val h = height
+            if (w <= 0 || h <= 0) return
+            val unit = glyphSizePx / VIEWPORT
+            val originX = (w - VIEWPORT * unit) * 0.5f
+            val originY = (h - VIEWPORT * unit) * 0.5f
+            renderer.draw(canvas, this, unit, originX, originY)
+        } catch (t: Throwable) {
+            // Never let a drawing error propagate into SystemUI's draw pass.
+            fail(t)
+        }
     }
 
     override fun onDetachedFromWindow() {
-        super.onDetachedFromWindow()
-        hideAndReset()
+        try {
+            super.onDetachedFromWindow()
+        } catch (_: Throwable) {
+        }
+        try {
+            hideAndReset()
+        } catch (t: Throwable) {
+            try {
+                Log.e(TAG, "Glyph detach cleanup failed", t)
+            } catch (_: Throwable) {
+            }
+        }
     }
 }

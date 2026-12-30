@@ -84,7 +84,13 @@ class MainModule : XposedModule() {
 
     private fun hookFaceState(cl: ClassLoader) {
         val kumClass = findClass(cl, "com.android.keyguard.KeyguardUpdateMonitor") ?: return
-        val isRunning = findMethod(kumClass, "isFaceAuthOrDetectionRunning")
+        val isRunning = findMethod(kumClass, "isFaceAuthOrDetectionRunning")?.also { m ->
+            try {
+                m.isAccessible = true
+            } catch (t: Throwable) {
+                log(Log.WARN, TAG, "Cannot make face-running getter accessible", t)
+            }
+        }
 
         val notifyRunning = findMethod(kumClass, "notifyFaceRunningStateChanged")
         hookSafely(notifyRunning, "KeyguardUpdateMonitor.notifyFaceRunningStateChanged", object : XposedInterface.Hooker {
@@ -156,7 +162,7 @@ class MainModule : XposedModule() {
     private fun hookStockFaceUi(cl: ClassLoader) {
         // 1. "Recognizing face..." text shown while face auth is running.
         val kicClass = findClass(cl, "com.android.systemui.statusbar.KeyguardIndicationController")
-        val showRecognizing = findMethod(kicClass, "showFaceUnlockRecognizingMessage")
+        val showRecognizing = findVoidMethod(kicClass, "showFaceUnlockRecognizingMessage")
         hookSafely(showRecognizing, "KeyguardIndicationController.showFaceUnlockRecognizingMessage",
             object : XposedInterface.Hooker {
                 override fun intercept(chain: XposedInterface.Chain): Any? {
@@ -168,7 +174,7 @@ class MainModule : XposedModule() {
         // 2. Camera-cutout scanning rim from FaceScanningOverlay. Only the rim
         // is suppressed; drawCameraProtection() and its privacy dot keep working.
         val overlayClass = findClass(cl, "com.android.systemui.FaceScanningOverlay")
-        val drawRim = findMethod(overlayClass, "drawFaceScanningRim", Canvas::class.java)
+        val drawRim = findVoidMethod(overlayClass, "drawFaceScanningRim", Canvas::class.java)
         hookSafely(drawRim, "FaceScanningOverlay.drawFaceScanningRim", object : XposedInterface.Hooker {
             override fun intercept(chain: XposedInterface.Chain): Any? {
                 return null
@@ -195,6 +201,19 @@ class MainModule : XposedModule() {
             log(Log.WARN, TAG, "Method not found: ${owner.name}#$name")
             null
         }
+    }
+
+    /**
+     * Finds a method and verifies it returns void before installing a hook
+     * that swallows it and returns null.
+     */
+    private fun findVoidMethod(owner: Class<*>?, name: String, vararg params: Class<*>): Method? {
+        val method = findMethod(owner, name, *params) ?: return null
+        if (method.returnType != Void.TYPE) {
+            log(Log.WARN, TAG, "Skipping $name: unexpected return type ${method.returnType}")
+            return null
+        }
+        return method
     }
 
     private fun hookSafely(method: Method?, label: String, hooker: XposedInterface.Hooker) {

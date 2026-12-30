@@ -16,7 +16,7 @@ No XML drawables, no image/SVG assets, no third-party libraries.
 There is a companion **LSPosed module** that puts this glyph on the real system lock screen in place
 of the stock face-recognition feedback.
 
-- **Module APK:** [`face-id-lockscreen-module-debug.apk`](https://github.com/notankit404-dev/face-id-liquid-glass/releases/download/module-v1.0.0/face-id-lockscreen-module-debug.apk)
+- **Module APK:** [`face-id-lockscreen-module-debug.apk`](https://github.com/notankit404-dev/face-id-liquid-glass/releases/download/module-v1.1.0/face-id-lockscreen-module-debug.apk)
 - **Requires:** rooted PixelOS Android 17 with **LSPosed** (modern libxposed API 101+), face unlock
   enrolled, and a PIN/pattern/password fallback. The demo app is not needed on the phone.
 - **Install:** install the APK → enable **Face ID Lock Screen** in LSPosed → keep
@@ -26,8 +26,12 @@ of the stock face-recognition feedback.
   dot still works), and draws the Liquid Glass glyph at the centre of the lock screen while face auth
   runs, turning green/checkmark on success and shaking red on failure.
 - **Source & details:** [`lockscreen-module/`](lockscreen-module/README.md) — pure Android
-  `Canvas`/AGSL port (no Compose in SystemUI), hooks resolved defensively, logs under the
+  `Canvas` port (no Compose and no AGSL/RenderEffect in SystemUI), hooks resolved defensively,
+  every SystemUI callback exception-guarded, self-disables on errors, logs under the
   `FaceIdLockScreen` tag.
+- **v1.1.0:** removes the AGSL shader from the SystemUI overlay and hardens every callback after the
+  v1.0.0 module triggered LSPosed 2.2.3 Safe Mode. If you were in Safe Mode, reboot and disable the
+  old module before installing v1.1.0.
 - **Status:** written against the PixelOS-AOSP `seventeen` SystemUI sources and compiled cleanly;
   not yet runtime-tested on a physical device (no device/emulator in the build environment).
 
